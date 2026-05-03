@@ -16,44 +16,107 @@ type OpenBao struct {
 	client *openbao.Client
 }
 
-// SecretsEnableTransitEngineSafe enables the transit secrets engine at the specified path if it's not already enabled.
-// This is idempotent and can be called multiple times without side effects.
-func (c *OpenBao) SecretsEnableTransitEngineSafe(path string) error {
-	mounts, err := c.client.Sys().ListMounts()
+// Constructor to create OpenBaoSecretManager
+func NewOpenBaoSecretManager(addr, token string) (SecretManager, error) {
+	config := openbao.DefaultConfig()
+	client, err := openbao.NewClient(config)
 	if err != nil {
+		return nil, err
+	}
+	// Set address
+	if err = client.SetAddress(addr); err != nil {
+		return nil, err
+	}
+	// Set token
+	if token == "" {
+		t, err := GetVaultToken()
+		if err != nil {
+			token = "root"
+		}
+		token = t
+	}
+	client.SetToken(token)
+	return &OpenBao{client: client}, nil
+}
+
+// Sets Token
+func (c *OpenBao) SetToken(v string) {
+	c.client.SetToken(v)
+}
+
+// Run a callback function with retry. Attempts fetching vault token if there is a token error.
+func (c *OpenBao) WithRetry(maxRetries int, callback func() error) error {
+	if maxRetries < 0 {
+		maxRetries = 0
+	}
+
+	var lastErr error
+
+	for i := 0; i <= maxRetries; i++ {
+		err := callback()
+		if err == nil {
+			return nil
+		}
+
+		lastErr = err
+
+		if IsTokenError(err) {
+			// Reload token from injected file
+			token, tErr := GetVaultToken()
+			if tErr != nil {
+				return tErr
+			}
+
+			c.client.SetToken(token)
+			continue
+		}
+
+		// Non-token error → fail immediately
 		return err
 	}
 
-	// Already exists? Return no error. Maintains idempotency.
-	if _, ok := mounts[path+"/"]; ok {
-		return nil
-	}
+	return lastErr
+}
 
-	return c.client.Sys().Mount(path, &openbao.MountInput{
-		Type:        "transit",
-		Description: "Restricted access global transit secrets store for NextHIS",
+// SecretsEnableTransitEngineSafe enables the transit secrets engine at the specified path if it's not already enabled.
+// This is idempotent and can be called multiple times without side effects.
+func (c *OpenBao) SecretsEnableTransitEngineSafe(path string) error {
+	return c.WithRetry(1, func() error {
+		mounts, err := c.client.Sys().ListMounts()
+		if err != nil {
+			return err
+		}
+		// Already exists? Return no error. Maintains idempotency.
+		if _, ok := mounts[path+"/"]; ok {
+			return nil
+		}
+		return c.client.Sys().Mount(path, &openbao.MountInput{
+			Type:        "transit",
+			Description: "Restricted access global transit secrets store for NextHIS",
+		})
 	})
 }
 
 // SecretsEnableTransitEngineSafe enables the KV-v2 secrets engine at the specified path if it's not already enabled.
 // This is idempotent and can be called multiple times without side effects.
 func (c *OpenBao) SecretsEnableKVEngineSafe(path string) error {
-	mounts, err := c.client.Sys().ListMounts()
-	if err != nil {
-		return err
-	}
+	return c.WithRetry(1, func() error {
+		mounts, err := c.client.Sys().ListMounts()
+		if err != nil {
+			return err
+		}
 
-	// Already exists? Return no error. Maintains idempotency.
-	if _, ok := mounts[path+"/"]; ok {
-		return nil
-	}
-
-	return c.client.Sys().Mount(path, &openbao.MountInput{
-		Type:        "kv",
-		Description: "Restricted access global key-value secrets store for NextHIS",
-		Options: map[string]string{
-			"version": "2", // KV Version 2. Use "1" for KV Version 1
-		},
+		// Already exists? Return no error. Maintains idempotency.
+		if _, ok := mounts[path+"/"]; ok {
+			return nil
+		}
+		return c.client.Sys().Mount(path, &openbao.MountInput{
+			Type:        "kv",
+			Description: "Restricted access global key-value secrets store for NextHIS",
+			Options: map[string]string{
+				"version": "2", // KV Version 2. Use "1" for KV Version 1
+			},
+		})
 	})
 }
 
@@ -61,30 +124,33 @@ func (c *OpenBao) SecretsEnableKVEngineSafe(path string) error {
 //
 // Example: For creating a key for encrypting PII data for a specific organization:
 //
-// - secretPath: fmt.Sprintf("regions/%s/transit/person_pii", regionID)`
+// - secretPath: fmt.Sprintf("regions/%s/transit/keys/person_pii", regionID)`
 // - keyType: "aes256-gcm96"
 func (c *OpenBao) CreateKeyIfNotExistsSafe(secretPath string, keyType KeyType) error {
-	// Check if KeyType is valid
-	if !keyType.isValid() {
-		return fmt.Errorf("invalid key type: %s", keyType)
-	}
+	return c.WithRetry(1, func() error {
+		// Check if KeyType is valid
+		if !keyType.isValid() {
+			return fmt.Errorf("invalid key type: %s", keyType)
+		}
 
-	// Check if exists
-	secret, err := c.client.Logical().Read(secretPath)
-	if err != nil {
+		// Check if exists
+		secret, err := c.client.Logical().Read(secretPath)
+		if err != nil {
+			return err
+		}
+
+		// Secret already exists? Return no error. Maintains idempotency.
+		if secret != nil {
+			return nil
+		}
+
+		// Create
+		_, err = c.client.Logical().Write(secretPath, map[string]any{
+			"type": keyType,
+		})
 		return err
-	}
-
-	// Secret already exists? Return no error. Maintains idempotency.
-	if secret != nil {
-		return nil
-	}
-
-	// Create
-	_, err = c.client.Logical().Write(secretPath, map[string]any{
-		"type": keyType,
 	})
-	return err
+
 }
 
 // UpdateKVSecret creates or updates a secret using a mountPath and secretPath. If the path exists, a new version is created.
@@ -96,12 +162,14 @@ func (c *OpenBao) CreateKeyIfNotExistsSafe(secretPath string, keyType KeyType) e
 //
 // - `secretPath`: the path relative to the `mountPath` where the data is to be stored
 func (c *OpenBao) UpsertKVSecret(ctx context.Context, mountPath, secretPath string, data map[string]any) error {
-	// Upsert
-	_, err := c.client.KVv2(mountPath).Put(ctx, secretPath, data)
-	if err != nil {
-		return err
-	}
-	return nil
+	return c.WithRetry(1, func() error {
+		// Upsert
+		_, err := c.client.KVv2(mountPath).Put(ctx, secretPath, data)
+		if err != nil {
+			return err
+		}
+		return nil
+	})
 }
 
 // GetKVSecret fetches a KV Secret from given mountPath and secretPath.
@@ -112,31 +180,45 @@ func (c *OpenBao) UpsertKVSecret(ctx context.Context, mountPath, secretPath stri
 //
 // - `secretPath`: the path relative to the `mountPath` where the data is to be stored
 func (c *OpenBao) GetKVSecret(ctx context.Context, mountPath, secretPath string) (map[string]any, error) {
-	// Upsert
-	secret, err := c.client.KVv2(mountPath).Get(ctx, secretPath)
-	if err != nil {
-		return nil, err
-	}
-	return secret.Data, nil
+	var (
+		secret *openbao.KVSecret
+		err    error
+	)
+	err = c.WithRetry(1, func() error {
+		secret, err = c.client.KVv2(mountPath).Get(ctx, secretPath)
+		if err != nil {
+			return err
+		}
+		return nil
+	})
+	return secret.Data, err
 }
 
 // HMAC generates an HMAC for the given data using a predefined key in OpenBao
 func (c *OpenBao) HMAC(enginePath, keyName string, data []byte) (string, error) {
-	path := fmt.Sprintf("%s/hmac/%s", enginePath, keyName)
+	var (
+		hmac string
+		err  error
+		ok   bool
+	)
+	err = c.WithRetry(1, func() error {
+		path := fmt.Sprintf("%s/hmac/%s", enginePath, keyName)
 
-	resp, err := c.client.Logical().Write(path, map[string]any{
-		"input": base64.StdEncoding.EncodeToString(data),
+		resp, err := c.client.Logical().Write(path, map[string]any{
+			"input": base64.StdEncoding.EncodeToString(data),
+		})
+		if err != nil {
+			return err
+		}
+
+		hmac, ok = resp.Data["hmac"].(string)
+		if !ok {
+			return fmt.Errorf("hmac missing")
+		}
+		return nil
 	})
-	if err != nil {
-		return "", err
-	}
 
-	hmac, ok := resp.Data["hmac"].(string)
-	if !ok {
-		return "", fmt.Errorf("hmac missing")
-	}
-
-	return hmac, nil
+	return hmac, err
 }
 
 // All plaintext data must be base64-encoded.
@@ -152,18 +234,28 @@ func (c *OpenBao) Encrypt(enginePath, keyName string, data []byte) (string, erro
 
 	input := base64.StdEncoding.EncodeToString(data)
 
-	resp, err := c.client.Logical().Write(path, map[string]interface{}{
-		"plaintext": input,
-	})
-	if err != nil {
-		return "", err
-	}
+	var (
+		cipher string
+		err    error
+		ok     bool
+	)
 
-	cipher, ok := resp.Data["ciphertext"].(string)
-	if !ok {
-		return "", fmt.Errorf("ciphertext missing in response")
-	}
-	return cipher, nil
+	err = c.WithRetry(1, func() error {
+		resp, err := c.client.Logical().Write(path, map[string]interface{}{
+			"plaintext": input,
+		})
+		if err != nil {
+			return err
+		}
+
+		cipher, ok = resp.Data["ciphertext"].(string)
+		if !ok {
+			return fmt.Errorf("ciphertext missing in response")
+		}
+		return nil
+	})
+	return cipher, err
+
 }
 
 // Decrypt decrypts the given cipher using OpenBao's transit engine
@@ -171,17 +263,26 @@ func (c *OpenBao) Decrypt(enginePath, keyName string, cipherText string) ([]byte
 	// path := fmt.Sprintf("nexthis/tenants/transit/decrypt/tenant_%s_pii", organizationID)
 	path := fmt.Sprintf("%s/decrypt/%s", enginePath, keyName)
 
-	resp, err := c.client.Logical().Write(path, map[string]interface{}{
-		"ciphertext": cipherText,
+	var (
+		decoded []byte
+		err     error
+	)
+	err = c.WithRetry(1, func() error {
+		resp, err := c.client.Logical().Write(path, map[string]interface{}{
+			"ciphertext": cipherText,
+		})
+		if err != nil {
+			return err
+		}
+
+		plaintextB64, ok := resp.Data["plaintext"].(string)
+		if !ok {
+			return fmt.Errorf("plaintext missing in response")
+		}
+
+		decoded, err = base64.StdEncoding.DecodeString(plaintextB64)
+		return err
 	})
-	if err != nil {
-		return nil, err
-	}
 
-	plaintextB64, ok := resp.Data["plaintext"].(string)
-	if !ok {
-		return nil, fmt.Errorf("plaintext missing in response")
-	}
-
-	return base64.StdEncoding.DecodeString(plaintextB64)
+	return decoded, err
 }

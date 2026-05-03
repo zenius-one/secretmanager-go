@@ -2,8 +2,6 @@ package secretmanager
 
 import (
 	"fmt"
-
-	openbao "github.com/openbao/openbao/api/v2"
 )
 
 type SecretManagerType string
@@ -61,21 +59,7 @@ func NewSecretManager(addr, token string, secretManagerType SecretManagerType) (
 	}
 	switch *smType {
 	case SecretMangagerTypeOpenBao:
-		config := openbao.DefaultConfig()
-		client, err := openbao.NewClient(config)
-		if err != nil {
-			return nil, err
-		}
-		// Set address
-		if err = client.SetAddress(addr); err != nil {
-			return nil, err
-		}
-		// Set token
-		if token == "" {
-			token = "root"
-		}
-		client.SetToken(token)
-		return &OpenBao{client: client}, nil
+		return NewOpenBaoSecretManager(addr, token)
 	default:
 		return nil, fmt.Errorf("Unimplemented secret manager. Contact support: developer@zenius.one!")
 	}
