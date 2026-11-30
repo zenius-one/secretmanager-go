@@ -57,7 +57,7 @@ type SecretManager interface {
 	Decrypt(enginePath, keyName string, cipherText string) ([]byte, error)                       // Decrypt the given cipher using OpenBao's transit engine.
 	SecretsEnableTransitEngineSafe(path string) error                                            // Enables the transit secrets engine. Idempotent operation.
 	SecretsEnableKVEngineSafe(path string) error                                                 // Enables the KV-v2 secrets engine. Idempotent operation.
-	CreateKeyIfNotExistsSafe(secretPath string, keyType KeyType) error                           // Create a Key. Idempotent operation.
+	CreateKeyIfNotExistsSafe(secretPath string, keyType KeyType, args map[string]any) error      // Create a Key. Idempotent operation.
 	UpsertKVSecret(ctx context.Context, mountPath, secretPath string, data map[string]any) error // Update a KVv2 Secret (new version).
 	GetKVSecret(ctx context.Context, mountPath, secretPath string) (map[string]any, error)       // Get a KV Secret.
 	SetToken(v string)                                                                           // Set a token.

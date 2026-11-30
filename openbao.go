@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"fmt"
+	"maps"
 
 	openbao "github.com/openbao/openbao/api/v2"
 )
@@ -126,7 +127,7 @@ func (c *OpenBao) SecretsEnableKVEngineSafe(path string) error {
 //
 // - secretPath: fmt.Sprintf("regions/%s/transit/keys/person_pii", regionID)`
 // - keyType: "aes256-gcm96"
-func (c *OpenBao) CreateKeyIfNotExistsSafe(secretPath string, keyType KeyType) error {
+func (c *OpenBao) CreateKeyIfNotExistsSafe(secretPath string, keyType KeyType, args map[string]any) error {
 	return c.WithRetry(1, func() error {
 		// Check if KeyType is valid
 		if !keyType.isValid() {
@@ -144,10 +145,18 @@ func (c *OpenBao) CreateKeyIfNotExistsSafe(secretPath string, keyType KeyType) e
 			return nil
 		}
 
-		// Create
-		_, err = c.client.Logical().Write(secretPath, map[string]any{
+		keyMap := map[string]any{
 			"type": keyType,
-		})
+		}
+		switch keyType {
+		case KeyTypeHMAC:
+			keyMap["key_size"] = 32 // 256-bit HMAC
+		default:
+		}
+		maps.Copy(keyMap, args)
+
+		// Create
+		_, err = c.client.Logical().Write(secretPath, keyMap)
 		return err
 	})
 
