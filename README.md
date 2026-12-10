@@ -114,3 +114,15 @@ You can also use a vendor specific SecretManager exposed as:
 - **OpenBao**: `NewOpenBaoSecretManager`
 
 ---
+
+---
+
+## Releasing
+
+Releases are driven by [Changesets](https://github.com/changesets/changesets). Do not tag by hand.
+
+1. In your pull request, run `pnpm install` once, then `pnpm changeset`, and commit the file it writes.
+2. Merging to `main` makes `.github/workflows/release.yml` bump the version in `package.json`, write `CHANGELOG.md`, tag
+   `vX.Y.Z` and create the GitHub Release.
+
+If a release stops half way, run the Release workflow by hand.

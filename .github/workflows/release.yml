@@ -1,0 +1,98 @@
+name: Release
+
+# Single-stage, Changesets-driven release, as in zenius-one/nexthis: pending .changeset/*.md files bump package.json and
+# CHANGELOG.md in a commit pushed straight to main, and that version is then tagged vX.Y.Z with a GitHub Release.
+#
+# main's branch protection, if any, must let github-actions[bot] push.
+#
+# Recovering a half-finished release: run this workflow by hand. It tags and releases whatever version is committed but
+# missing, and does nothing for one already released.
+on:
+  push:
+    branches: [main]
+    paths:
+      - ".changeset/**"
+      - ".github/workflows/release.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write # push the version commit and the tag, create the release
+  pull-requests: read # changelog-github links each entry to its pull request
+
+jobs:
+  release:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - uses: pnpm/setup@v2
+        with:
+          runtime: node@24
+          cache: true
+          install: false
+
+      - run: pnpm install --frozen-lockfile
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+
+      # Before the version commit, so a broken main consumes no changeset.
+      - name: Build, vet and test
+        run: |
+          go build ./...
+          go vet ./...
+          go test -race ./...
+
+      - name: Version
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if ! ls .changeset/*.md 2>/dev/null | grep -qv '/README\.md$'; then
+            echo "No pending changesets."
+            exit 0
+          fi
+          pnpm exec changeset version
+          if git diff --quiet -- package.json; then exit 0; fi
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add package.json CHANGELOG.md .changeset
+          git commit -m "chore: version packages [skip ci]"
+          # Another pull request can merge while this runs, which makes a plain push non-fast-forward.
+          for attempt in 1 2 3 4 5; do
+            if git push origin HEAD:main; then exit 0; fi
+            echo "Push rejected (main moved); rebasing (attempt $attempt/5)."
+            git pull --rebase --autostash origin main
+          done
+          echo "::error::Could not push to main after 5 attempts."
+          exit 1
+
+      - name: Tag and release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          version="$(jq -r .version package.json)"
+          tag="v$version"
+          if git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null; then
+            echo "$tag already exists."
+          else
+            git config user.name "github-actions[bot]"
+            git config user.email "github-actions[bot]@users.noreply.github.com"
+            git tag -a "$tag" -m "Release $tag"
+            git push origin "$tag"
+          fi
+          # Versions released before this workflow have no changelog section, and get no release.
+          awk -v heading="## $version" '$0 == heading {found = 1; next} /^## / {found = 0} found' CHANGELOG.md 2>/dev/null > /tmp/notes.md || true
+          if [ -s /tmp/notes.md ] && ! gh release view "$tag" >/dev/null 2>&1; then
+            gh release create "$tag" --verify-tag --title "$tag" --notes-file /tmp/notes.md
+          fi
