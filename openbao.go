@@ -80,44 +80,52 @@ func (c *OpenBao) WithRetry(maxRetries int, callback func() error) error {
 }
 
 // SecretsEnableTransitEngineSafe enables the transit secrets engine at the specified path if it's not already enabled.
-// This is idempotent and can be called multiple times without side effects.
+// This is idempotent and safe to call concurrently.
 func (c *OpenBao) SecretsEnableTransitEngineSafe(path string) error {
-	return c.WithRetry(1, func() error {
-		mounts, err := c.client.Sys().ListMounts()
-		if err != nil {
-			return err
-		}
-		// Already exists? Return no error. Maintains idempotency.
-		if _, ok := mounts[path+"/"]; ok {
-			return nil
-		}
-		return c.client.Sys().Mount(path, &openbao.MountInput{
-			Type:        "transit",
-			Description: "Restricted access global transit secrets store for NextHIS",
-		})
+	return c.enableEngineSafe(path, &openbao.MountInput{
+		Type:        "transit",
+		Description: "Restricted access global transit secrets store for NextHIS",
 	})
 }
 
-// SecretsEnableTransitEngineSafe enables the KV-v2 secrets engine at the specified path if it's not already enabled.
-// This is idempotent and can be called multiple times without side effects.
+// SecretsEnableKVEngineSafe enables the KV-v2 secrets engine at the specified path if it's not already enabled.
+// This is idempotent and safe to call concurrently.
 func (c *OpenBao) SecretsEnableKVEngineSafe(path string) error {
+	return c.enableEngineSafe(path, &openbao.MountInput{
+		Type:        "kv",
+		Description: "Restricted access global key-value secrets store for NextHIS",
+		Options: map[string]string{
+			"version": "2", // KV Version 2. Use "1" for KV Version 1
+		},
+	})
+}
+
+// enableEngineSafe mounts a secrets engine unless one is already mounted at path. Another caller can mount it between
+// the check and the mount, which OpenBao refuses with "path is already in use". So after a failed mount, look again: an
+// engine of the wanted type being there is success.
+func (c *OpenBao) enableEngineSafe(path string, input *openbao.MountInput) error {
 	return c.WithRetry(1, func() error {
 		mounts, err := c.client.Sys().ListMounts()
 		if err != nil {
 			return err
 		}
-
 		// Already exists? Return no error. Maintains idempotency.
 		if _, ok := mounts[path+"/"]; ok {
 			return nil
 		}
-		return c.client.Sys().Mount(path, &openbao.MountInput{
-			Type:        "kv",
-			Description: "Restricted access global key-value secrets store for NextHIS",
-			Options: map[string]string{
-				"version": "2", // KV Version 2. Use "1" for KV Version 1
-			},
-		})
+
+		mountErr := c.client.Sys().Mount(path, input)
+		if mountErr == nil {
+			return nil
+		}
+		mounts, err = c.client.Sys().ListMounts()
+		if err != nil {
+			return mountErr
+		}
+		if mount, ok := mounts[path+"/"]; ok && mount.Type == input.Type {
+			return nil
+		}
+		return mountErr
 	})
 }
 
