@@ -1,6 +1,6 @@
 {
   "name": "@zenius-one/secretmanager-go",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "private": true,
   "description": "Version-tracking shim for the Go module at this path (github.com/zenius-one/secretmanager-go). NOT an npm package, never published. Exists only so Changesets can bump the version and write the changelog.",
   "license": "MIT",
